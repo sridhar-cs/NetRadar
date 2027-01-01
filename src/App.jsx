@@ -80,14 +80,52 @@ const formatUptime = (totalSec) => {
   return [hrs, mins, secs].map(v => String(v).padStart(2, '0')).join(':');
 };
 
+const BACKEND_WS_URL = import.meta.env.VITE_BACKEND_WS_URL || '';
+const isHttpsWithoutBackend =
+  typeof window !== 'undefined' &&
+  window.location.protocol === 'https:' &&
+  window.location.hostname !== 'localhost' &&
+  window.location.hostname !== '127.0.0.1' &&
+  !BACKEND_WS_URL;
+
 const isDeviceOnline = (lastSeen, nowMs) => {
   if (!lastSeen) return false;
   const ts = Date.parse(lastSeen);
   return Number.isFinite(ts) && nowMs - ts < 10000;
 };
 
+const getCloudInterfaceMetrics = (dev, ifaceName) => {
+  if (
+    ifaceName &&
+    ifaceName !== 'All Interfaces' &&
+    dev?.perInterface &&
+    Object.prototype.hasOwnProperty.call(dev.perInterface, ifaceName)
+  ) {
+    const entry = dev.perInterface[ifaceName];
+    return {
+      download: Number(entry?.download) || 0,
+      upload: Number(entry?.upload) || 0,
+      totalPackets: entry?.packets != null ? Number(entry.packets) || 0 : (Number(dev?.totalPackets) || 0)
+    };
+  }
+  if (dev?.perInterface?.['All Interfaces']) {
+    const allEntry = dev.perInterface['All Interfaces'];
+    return {
+      download: Number(allEntry.download) || 0,
+      upload: Number(allEntry.upload) || 0,
+      totalPackets: allEntry.packets != null ? Number(allEntry.packets) || 0 : (Number(dev?.totalPackets) || 0)
+    };
+  }
+  return {
+    download: Number(dev?.download) || 0,
+    upload: Number(dev?.upload) || 0,
+    totalPackets: Number(dev?.totalPackets) || 0
+  };
+};
+
 export default function App() {
-  const [mode, setMode] = useState('SIMULATION');
+  const [mode, setMode] = useState(() => (isHttpsWithoutBackend && isFirebaseConfigured ? 'CLOUD' : 'SIMULATION'));
+  const [showHttpsLiveNotice, setShowHttpsLiveNotice] = useState(false);
   const [isRunning, setIsRunning] = useState(true);
   const isRunningRef = useRef(isRunning);
   const [interfaces, setInterfaces] = useState([]);
@@ -99,12 +137,21 @@ export default function App() {
   const [cloudDevices, setCloudDevices] = useState({});
   const [selectedDevice, setSelectedDevice] = useState('');
   const selectedDeviceRef = useRef('');
+  const [cloudInterface, setCloudInterface] = useState('All Interfaces');
+  const cloudInterfaceRef = useRef('All Interfaces');
   const lastCloudSeenRef = useRef('');
   const [cloudNowTs, setCloudNowTs] = useState(() => Date.now());
   const [trafficData, setTrafficData] = useState([]);
   const [packets, setPackets] = useState([]);
-  const [alerts, setAlerts] = useState([
-    { id: 1, time: '20:50:12', type: 'INFO', msg: 'Simulation Engine started on Interface: Wi-Fi (wlan0)' }
+  const [alerts, setAlerts] = useState(() => [
+    {
+      id: 1,
+      time: new Date().toTimeString().split(' ')[0],
+      type: 'INFO',
+      msg: isHttpsWithoutBackend && isFirebaseConfigured
+        ? 'Cloud Lab Mode started — streaming lab devices from Firebase'
+        : 'Simulation Engine started on Interface: Wi-Fi (wlan0)'
+    }
   ]);
   const [protocolFilter, setProtocolFilter] = useState('ALL');
   const [stats, setStats] = useState({
@@ -233,8 +280,9 @@ export default function App() {
     setToast({ id: nowMs, time: timeStr, msg });
   }, []);
 
-  // Fetch available network interfaces from FastAPI backend
+  // Fetch available network interfaces from FastAPI backend (skip on HTTPS without backend URL)
   useEffect(() => {
+    if (isHttpsWithoutBackend) return;
     let isCancelled = false;
 
     const loadInterfaces = async () => {
@@ -345,7 +393,7 @@ export default function App() {
 
   // Live Wi-Fi WebSocket connection to FastAPI backend
   useEffect(() => {
-    if (mode !== 'LIVE') return;
+    if (mode !== 'LIVE' || isHttpsWithoutBackend) return;
 
     let isManualClose = false;
     let hasHandledFailure = false;
@@ -372,7 +420,10 @@ export default function App() {
       setMode('SIMULATION');
     };
 
-    const wsUrl = `ws://localhost:8000/ws/traffic?interface=${encodeURIComponent(selectedInterface)}`;
+    const baseWsUrl = BACKEND_WS_URL
+      ? BACKEND_WS_URL.replace(/\/$/, '')
+      : 'ws://localhost:8000/ws/traffic';
+    const wsUrl = `${baseWsUrl}?interface=${encodeURIComponent(selectedInterface)}`;
 
     try {
       ws = new WebSocket(wsUrl);
@@ -459,10 +510,14 @@ export default function App() {
     };
   }, [mode, selectedInterface, recordBandwidthSample, checkThresholdAlert]);
 
-  // Keep selectedDeviceRef synced and refresh online/offline indicators in Cloud mode
+  // Keep refs synced and refresh online/offline indicators in Cloud mode
   useEffect(() => {
     selectedDeviceRef.current = selectedDevice;
   }, [selectedDevice]);
+
+  useEffect(() => {
+    cloudInterfaceRef.current = cloudInterface;
+  }, [cloudInterface]);
 
   useEffect(() => {
     if (mode !== 'CLOUD') return;
@@ -470,14 +525,33 @@ export default function App() {
     return () => clearInterval(timer);
   }, [mode]);
 
+  // Available interfaces for the currently selected Cloud device
+  const cloudInterfaceOptions = useMemo(() => {
+    const dev = cloudDevices[selectedDevice];
+    if (Array.isArray(dev?.interfaces) && dev.interfaces.length > 0) {
+      return dev.interfaces.includes('All Interfaces')
+        ? dev.interfaces
+        : ['All Interfaces', ...dev.interfaces];
+    }
+    if (dev?.perInterface && typeof dev.perInterface === 'object') {
+      const keys = Object.keys(dev.perInterface).filter(k => k !== 'All Interfaces');
+      return ['All Interfaces', ...keys];
+    }
+    return ['All Interfaces'];
+  }, [cloudDevices, selectedDevice]);
+
   // Apply a single Firebase device snapshot to dashboard state
-  const applyCloudDeviceSnapshot = useCallback((deviceName, dev) => {
+  const applyCloudDeviceSnapshot = useCallback((deviceName, dev, ifaceOverride) => {
     if (!dev) return;
 
+    const requestedIface = ifaceOverride ?? cloudInterfaceRef.current;
+    const hasIface =
+      requestedIface === 'All Interfaces' ||
+      (dev?.perInterface && Object.prototype.hasOwnProperty.call(dev.perInterface, requestedIface));
+    const effectiveIface = hasIface ? requestedIface : 'All Interfaces';
+
     const timeStr = dev.time || new Date().toTimeString().split(' ')[0];
-    const download = Number(dev.download) || 0;
-    const upload = Number(dev.upload) || 0;
-    const totalPackets = Number(dev.totalPackets) || 0;
+    const { download, upload, totalPackets } = getCloudInterfaceMetrics(dev, effectiveIface);
     const connections = Array.isArray(dev.connections) ? dev.connections : [];
 
     setTrafficData(prev => {
@@ -585,6 +659,16 @@ export default function App() {
   const handleSelectCloudDevice = (nextDevice) => {
     setSelectedDevice(nextDevice);
     selectedDeviceRef.current = nextDevice;
+    const dev = cloudDevices[nextDevice];
+    const availableIfaces = Array.isArray(dev?.interfaces) && dev.interfaces.length > 0
+      ? dev.interfaces
+      : ['All Interfaces'];
+    const nextIface = availableIfaces.includes(cloudInterfaceRef.current)
+      ? cloudInterfaceRef.current
+      : 'All Interfaces';
+    setCloudInterface(nextIface);
+    cloudInterfaceRef.current = nextIface;
+
     setTrafficData([]);
     setPackets([]);
     setProtocolCounts({ HTTPS: 0, TCP: 0, UDP: 0, DNS: 0, HTTP: 0 });
@@ -594,12 +678,27 @@ export default function App() {
       upload: 0,
       totalPackets: 0
     }));
-    const dev = cloudDevices[nextDevice];
     if (dev && isRunningRef.current) {
       lastCloudSeenRef.current = dev.lastSeen || `${dev.time || ''}-${dev.totalPackets || 0}`;
-      applyCloudDeviceSnapshot(nextDevice, dev);
+      applyCloudDeviceSnapshot(nextDevice, dev, nextIface);
     } else {
       lastCloudSeenRef.current = '';
+    }
+  };
+
+  const handleSelectCloudInterface = (nextIface) => {
+    setCloudInterface(nextIface);
+    cloudInterfaceRef.current = nextIface;
+    setTrafficData([]);
+    const dev = cloudDevices[selectedDeviceRef.current];
+    if (dev && selectedDeviceRef.current) {
+      applyCloudDeviceSnapshot(selectedDeviceRef.current, dev, nextIface);
+    } else {
+      setStats(prev => ({
+        ...prev,
+        download: 0,
+        upload: 0
+      }));
     }
   };
 
@@ -611,8 +710,17 @@ export default function App() {
 
   // Auto-clear dashboard state when manually switching modes
   const handleModeChange = (nextMode) => {
-    if (nextMode === mode) return;
+    if (nextMode === 'LIVE' && isHttpsWithoutBackend) {
+      setShowHttpsLiveNotice(true);
+      return;
+    }
 
+    if (nextMode === mode) {
+      setShowHttpsLiveNotice(false);
+      return;
+    }
+
+    setShowHttpsLiveNotice(false);
     const timeStr = new Date().toTimeString().split(' ')[0];
     setTrafficData([]);
     setPackets([]);
@@ -638,6 +746,8 @@ export default function App() {
     setCloudDevices({});
     setSelectedDevice('');
     selectedDeviceRef.current = '';
+    setCloudInterface('All Interfaces');
+    cloudInterfaceRef.current = 'All Interfaces';
     const modeLabel = nextMode === 'LIVE'
       ? 'Switched to Live Wi-Fi Mode'
       : nextMode === 'CLOUD'
@@ -851,10 +961,31 @@ export default function App() {
                     const online = isDeviceOnline(dev?.lastSeen, cloudNowTs);
                     return (
                       <option key={name} value={name} className="bg-zinc-900 text-zinc-100">
-                        {online ? '● ' : '○ '}{name}
+                        {online ? '● ' : '○ '}{name}{online ? '' : ' (Offline)'}
                       </option>
                     );
                   })}
+                </select>
+                {selectedDevice && !isDeviceOnline(cloudDevices[selectedDevice]?.lastSeen, cloudNowTs) && (
+                  <span className="px-1.5 py-0.5 rounded text-[9px] font-bold bg-zinc-800 text-zinc-400 border border-zinc-700 shrink-0">
+                    OFFLINE
+                  </span>
+                )}
+              </div>
+
+              <div className="flex items-center gap-2 px-2.5 py-1 bg-zinc-900 border border-zinc-800 rounded-lg text-xs">
+                <Wifi className="w-3.5 h-3.5 text-cyan-400 shrink-0" />
+                <select
+                  value={cloudInterfaceOptions.includes(cloudInterface) ? cloudInterface : 'All Interfaces'}
+                  onChange={(e) => handleSelectCloudInterface(e.target.value)}
+                  className="bg-transparent text-zinc-200 font-mono text-xs outline-none cursor-pointer max-w-[180px]"
+                  aria-label="Select cloud device interface"
+                >
+                  {cloudInterfaceOptions.map((iface) => (
+                    <option key={iface} value={iface} className="bg-zinc-900 text-zinc-100">
+                      {iface}
+                    </option>
+                  ))}
                 </select>
               </div>
             </div>
@@ -894,6 +1025,37 @@ export default function App() {
           </button>
         </div>
       </header>
+
+      {/* Dismissible HTTPS notice when Live Wi-Fi Mode is clicked on a remote HTTPS host */}
+      {showHttpsLiveNotice && (
+        <div className="mb-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3 bg-amber-500/10 border border-amber-500/30 rounded-xl px-4 py-3 text-xs text-amber-100">
+          <div className="flex items-start gap-2.5">
+            <ShieldAlert className="w-4 h-4 text-amber-400 shrink-0 mt-0.5" />
+            <div>
+              <p className="font-semibold text-amber-300">Direct Live Wi-Fi Mode Requires Localhost</p>
+              <p className="text-zinc-300 mt-0.5 leading-relaxed">
+                Direct Live Wi-Fi Mode (WebSocket) only works on localhost. On the live web dashboard, use Cloud Lab Mode with <span className="font-mono text-amber-200">python agent/netradar_agent.py</span> to stream your real Wi-Fi/Ethernet traffic.
+              </p>
+            </div>
+          </div>
+          <div className="flex items-center gap-2 shrink-0">
+            <button
+              onClick={() => handleModeChange('CLOUD')}
+              className="inline-flex items-center justify-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold bg-purple-500/20 text-purple-300 border border-purple-500/40 hover:bg-purple-500/30 transition"
+            >
+              <Cloud className="w-3.5 h-3.5" />
+              Cloud Lab Mode
+            </button>
+            <button
+              onClick={() => setShowHttpsLiveNotice(false)}
+              className="p-1.5 rounded-lg text-zinc-400 hover:text-white hover:bg-zinc-800 transition"
+              aria-label="Dismiss notice"
+            >
+              <X className="w-4 h-4" />
+            </button>
+          </div>
+        </div>
+      )}
 
       {/* டாப் ஸ்டாட்ஸ் கார்டுகள் (Top KPI Cards) */}
       <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4 mb-4">
@@ -965,7 +1127,7 @@ export default function App() {
             </h2>
             <span className="text-zinc-300 font-mono text-xs">
               {mode === 'CLOUD'
-                ? `Room: ${roomCode || 'LAB-1'} • Device: ${selectedDevice || 'None'}`
+                ? `Room: ${roomCode || 'LAB-1'} • Device: ${selectedDevice || 'None'} • ${cloudInterfaceOptions.includes(cloudInterface) ? cloudInterface : 'All Interfaces'}`
                 : `Interface: ${selectedInterface === 'ALL' ? (mode === 'LIVE' ? 'ALL' : 'wlan0') : selectedInterface}`}
             </span>
           </div>
