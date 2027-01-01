@@ -83,6 +83,26 @@ def get_active_connections(limit: int = MAX_CONNECTIONS) -> list[dict]:
     return connections
 
 
+def get_per_nic_counters() -> dict:
+    try:
+        return psutil.net_io_counters(pernic=True) or {}
+    except (psutil.AccessDenied, PermissionError, OSError, RuntimeError):
+        return {}
+
+
+def get_active_nic_names(counters: dict) -> list[str]:
+    try:
+        if_stats = psutil.net_if_stats() or {}
+    except (psutil.AccessDenied, PermissionError, OSError, RuntimeError):
+        return list(counters.keys())
+
+    active = [
+        name for name in counters.keys()
+        if (name in if_stats and if_stats[name].isup)
+    ]
+    return active if active else list(counters.keys())
+
+
 def push_to_firebase(url: str, payload: dict) -> None:
     data = json.dumps(payload).encode("utf-8")
     req = urllib.request.Request(
@@ -116,25 +136,62 @@ def main() -> None:
     print(f"Target: {endpoint}")
     print("Press Ctrl+C to stop.\n")
 
-    prev_counters = psutil.net_io_counters()
+    prev_per_nic = get_per_nic_counters()
     prev_time = time.monotonic()
 
     try:
         while True:
             time.sleep(INTERVAL_SECONDS)
 
-            curr_counters = psutil.net_io_counters()
+            curr_per_nic = get_per_nic_counters()
             curr_time = time.monotonic()
             elapsed = max(curr_time - prev_time, 1e-6)
 
-            dl_bytes = max(0, curr_counters.bytes_recv - prev_counters.bytes_recv)
-            ul_bytes = max(0, curr_counters.bytes_sent - prev_counters.bytes_sent)
+            per_interface: dict[str, dict[str, float | int]] = {}
+            total_dl_bytes = 0
+            total_ul_bytes = 0
+            total_bytes_all = 0
+            total_packets = 0
 
-            download_mbps = round((dl_bytes * 8) / (elapsed * 1_000_000), 2)
-            upload_mbps = round((ul_bytes * 8) / (elapsed * 1_000_000), 2)
-            total_packets = curr_counters.packets_recv + curr_counters.packets_sent
+            active_names = get_active_nic_names(curr_per_nic)
 
-            prev_counters = curr_counters
+            for name in active_names:
+                curr = curr_per_nic[name]
+                prev = prev_per_nic.get(name)
+                if prev is not None:
+                    dl_bytes = max(0, curr.bytes_recv - prev.bytes_recv)
+                    ul_bytes = max(0, curr.bytes_sent - prev.bytes_sent)
+                else:
+                    dl_bytes = 0
+                    ul_bytes = 0
+
+                nic_total_bytes = curr.bytes_recv + curr.bytes_sent
+                nic_packets = curr.packets_recv + curr.packets_sent
+
+                per_interface[name] = {
+                    "download": round((dl_bytes * 8) / (elapsed * 1_000_000), 2),
+                    "upload": round((ul_bytes * 8) / (elapsed * 1_000_000), 2),
+                    "totalBytes": nic_total_bytes,
+                    "packets": nic_packets,
+                }
+
+                total_dl_bytes += dl_bytes
+                total_ul_bytes += ul_bytes
+                total_bytes_all += nic_total_bytes
+                total_packets += nic_packets
+
+            download_mbps = round((total_dl_bytes * 8) / (elapsed * 1_000_000), 2)
+            upload_mbps = round((total_ul_bytes * 8) / (elapsed * 1_000_000), 2)
+
+            interfaces = ["All Interfaces", *active_names]
+            per_interface["All Interfaces"] = {
+                "download": download_mbps,
+                "upload": upload_mbps,
+                "totalBytes": total_bytes_all,
+                "packets": total_packets,
+            }
+
+            prev_per_nic = curr_per_nic
             prev_time = curr_time
 
             now_local = datetime.now()
@@ -148,6 +205,8 @@ def main() -> None:
                 "download": download_mbps,
                 "upload": upload_mbps,
                 "totalPackets": total_packets,
+                "interfaces": interfaces,
+                "perInterface": per_interface,
                 "connections": connections,
                 "lastSeen": now_utc.isoformat(),
             }
